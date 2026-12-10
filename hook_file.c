@@ -1121,6 +1121,42 @@ HOOKDEF(NTSTATUS, WINAPI, NtCreateDirectoryObject,
 	return ret;
 }
 
+#ifndef SAGE_OBJDIRINFO_DEFINED
+#define SAGE_OBJDIRINFO_DEFINED
+typedef struct _OBJECT_DIRECTORY_INFORMATION {
+	UNICODE_STRING Name;
+	UNICODE_STRING TypeName;
+} OBJECT_DIRECTORY_INFORMATION, *POBJECT_DIRECTORY_INFORMATION;
+#endif
+
+// SAGE (pa-alk_249): names under \GLOBAL?? that betray a virtualized guest when
+// a sample enumerates the object directory (al-khaser Hyper-V object check).
+// VMBUS#<guid> / VDRVROOT are Hyper-V; VmGenerationCounter / VmGid come from the
+// ACPI VM-generation-ID device present on KVM/QEMU too.
+static BOOL mirage_is_vm_object_name(PUNICODE_STRING name)
+{
+	wchar_t tmp[64];
+	USHORT chars;
+
+	if (!name || !name->Buffer || name->Length == 0)
+		return FALSE;
+	chars = (USHORT)(name->Length / sizeof(wchar_t));
+	if (chars >= (USHORT)(sizeof(tmp) / sizeof(wchar_t)))
+		chars = (USHORT)(sizeof(tmp) / sizeof(wchar_t) - 1);
+	memcpy(tmp, name->Buffer, chars * sizeof(wchar_t));
+	tmp[chars] = L'\0';
+
+	if (_wcsnicmp(tmp, L"VMBUS", 5) == 0)
+		return TRUE;
+	if (_wcsicmp(tmp, L"VDRVROOT") == 0)
+		return TRUE;
+	if (_wcsicmp(tmp, L"VmGenerationCounter") == 0)
+		return TRUE;
+	if (_wcsicmp(tmp, L"VmGid") == 0)
+		return TRUE;
+	return FALSE;
+}
+
 HOOKDEF(NTSTATUS, WINAPI, NtQueryDirectoryObject,
   __in	   HANDLE DirectoryHandle,
   __out_opt  PVOID Buffer,
@@ -1130,8 +1166,45 @@ HOOKDEF(NTSTATUS, WINAPI, NtQueryDirectoryObject,
   __inout	PULONG Context,
   __out_opt  PULONG ReturnLength
 ) {
-	NTSTATUS ret = Old_NtQueryDirectoryObject(DirectoryHandle, Buffer, Length,
+	NTSTATUS ret;
+	POBJECT_DIRECTORY_INFORMATION info;
+	ULONG i, kept, max_entries;
+
+	ret = Old_NtQueryDirectoryObject(DirectoryHandle, Buffer, Length,
 		ReturnSingleEntry, RestartScan, Context, ReturnLength);
+
+	// SAGE: strip VM/Hyper-V object-directory entries from the result so a
+	// \GLOBAL?? enumeration never yields them. String data lives in the tail of
+	// the buffer and is left in place, so surviving entries' Name/TypeName
+	// pointers stay valid; only the fixed-size entry headers are compacted.
+	if (NT_SUCCESS(ret) && Buffer && Length >= sizeof(OBJECT_DIRECTORY_INFORMATION)) {
+		info = (POBJECT_DIRECTORY_INFORMATION)Buffer;
+		max_entries = Length / sizeof(OBJECT_DIRECTORY_INFORMATION);
+		if (ReturnSingleEntry) {
+			// One entry per call: if it is a VM artifact, re-issue the query
+			// (Old_ advances Context) until a clean entry or the enumeration
+			// ends (ret stops being NT_SUCCESS).
+			while (NT_SUCCESS(ret) && info->Name.Buffer &&
+				   mirage_is_vm_object_name(&info->Name)) {
+				ret = Old_NtQueryDirectoryObject(DirectoryHandle, Buffer, Length,
+					ReturnSingleEntry, FALSE, Context, ReturnLength);
+				info = (POBJECT_DIRECTORY_INFORMATION)Buffer;
+			}
+		} else {
+			// Whole batch: compact the NULL-terminated entry array in place.
+			kept = 0;
+			for (i = 0; i < max_entries && info[i].Name.Buffer != NULL; i++) {
+				if (mirage_is_vm_object_name(&info[i].Name))
+					continue;
+				if (kept != i)
+					info[kept] = info[i];
+				kept++;
+			}
+			if (kept < max_entries)
+				memset(&info[kept], 0, sizeof(OBJECT_DIRECTORY_INFORMATION));
+		}
+	}
+
 	// Don't log STATUS_BUFFER_TOO_SMALL
 	if (ret != 0xC0000023)
 		LOQ_ntstatus("filesystem", "p", "DirectoryHandle", DirectoryHandle);
