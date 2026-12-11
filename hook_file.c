@@ -1121,6 +1121,52 @@ HOOKDEF(NTSTATUS, WINAPI, NtCreateDirectoryObject,
 	return ret;
 }
 
+// Layout of a single NT object-directory entry as returned by
+// NtQueryDirectoryObject. Declared locally so the sandbox-transparency filter
+// below can walk the returned array without depending on a public SDK header.
+typedef struct _SAGE_OBJECT_DIRECTORY_INFORMATION {
+	UNICODE_STRING Name;
+	UNICODE_STRING TypeName;
+} SAGE_OBJECT_DIRECTORY_INFORMATION;
+
+// Returns TRUE if an object-directory entry name is a Hyper-V/VM artifact a
+// sample would use to fingerprint the analysis VM: any name containing
+// L"VMBUS#" or exactly matching L"VDRVROOT"/L"VmGenerationCounter"/L"VmGid".
+// Comparisons honor UNICODE_STRING.Length since the names are not guaranteed
+// to be null-terminated.
+static BOOLEAN sage_odi_is_vm_name(const UNICODE_STRING *name)
+{
+	static const wchar_t *exact_names[] = {
+		L"VDRVROOT", L"VmGenerationCounter", L"VmGid"
+	};
+	static const wchar_t vmbus[] = L"VMBUS#";
+	ULONG namelen;
+	ULONG vmbuslen;
+	ULONG i;
+
+	if (name == NULL || name->Buffer == NULL || name->Length == 0)
+		return FALSE;
+
+	namelen = name->Length / sizeof(wchar_t);
+
+	vmbuslen = (ULONG)UNILEN(vmbus);
+	if (namelen >= vmbuslen) {
+		for (i = 0; i + vmbuslen <= namelen; i++) {
+			if (_wcsnicmp(&name->Buffer[i], vmbus, vmbuslen) == 0)
+				return TRUE;
+		}
+	}
+
+	for (i = 0; i < sizeof(exact_names) / sizeof(exact_names[0]); i++) {
+		ULONG exlen = (ULONG)wcslen(exact_names[i]);
+		if (namelen == exlen &&
+			_wcsnicmp(name->Buffer, exact_names[i], exlen) == 0)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
 HOOKDEF(NTSTATUS, WINAPI, NtQueryDirectoryObject,
   __in	   HANDLE DirectoryHandle,
   __out_opt  PVOID Buffer,
@@ -1132,6 +1178,71 @@ HOOKDEF(NTSTATUS, WINAPI, NtQueryDirectoryObject,
 ) {
 	NTSTATUS ret = Old_NtQueryDirectoryObject(DirectoryHandle, Buffer, Length,
 		ReturnSingleEntry, RestartScan, Context, ReturnLength);
+
+	// Sandbox transparency: a sample enumerating the \GLOBAL?? object
+	// directory uses VM symlink entries (VMBUS#*, VDRVROOT,
+	// VmGenerationCounter, VmGid) to detect it is running under analysis.
+	// Compact them out of the returned OBJECT_DIRECTORY_INFORMATION array in
+	// place so the caller only ever sees entries a genuine end-user host would
+	// report and its 'found' flag stays false.
+	if (!g_config.no_stealth && NT_SUCCESS(ret) && Buffer != NULL && Length != 0) {
+		lasterror_t lasterror;
+		SAGE_OBJECT_DIRECTORY_INFORMATION *entries;
+		ULONG max_entries;
+		ULONG src;
+		ULONG dst;
+		ULONG removed;
+
+		get_lasterrors(&lasterror);
+
+		entries = (SAGE_OBJECT_DIRECTORY_INFORMATION *)Buffer;
+		if (ReturnSingleEntry)
+			max_entries = 1;
+		else
+			max_entries = Length / sizeof(SAGE_OBJECT_DIRECTORY_INFORMATION);
+
+		dst = 0;
+		removed = 0;
+
+		/* The OBJECT_DIRECTORY_INFORMATION array lives at the start of the
+		 * buffer; in multi-entry mode it is terminated by a zeroed entry. We
+		 * compact it in place, dropping any VM symlink entry so the caller's
+		 * enumeration never observes VMBUS#*, VDRVROOT, VmGenerationCounter or
+		 * VmGid and its 'found' stays false. */
+		for (src = 0; src < max_entries; src++) {
+			if (!ReturnSingleEntry && entries[src].Name.Buffer == NULL &&
+				entries[src].Name.Length == 0)
+				break;
+
+			if (sage_odi_is_vm_name(&entries[src].Name)) {
+				removed++;
+				continue;
+			}
+
+			if (dst != src)
+				entries[dst] = entries[src];
+			dst++;
+		}
+
+		if (removed > 0) {
+			ULONG removed_bytes = removed * sizeof(SAGE_OBJECT_DIRECTORY_INFORMATION);
+
+			/* Re-terminate the compacted array so callers that iterate until a
+			 * null Name stop at the correct (shortened) boundary. */
+			if (dst < max_entries)
+				memset(&entries[dst], 0,
+					sizeof(SAGE_OBJECT_DIRECTORY_INFORMATION));
+
+			if (ReturnLength != NULL && *ReturnLength >= removed_bytes)
+				*ReturnLength -= removed_bytes;
+
+			if (Context != NULL && *Context >= removed)
+				*Context -= removed;
+		}
+
+		set_lasterrors(&lasterror);
+	}
+
 	// Don't log STATUS_BUFFER_TOO_SMALL
 	if (ret != 0xC0000023)
 		LOQ_ntstatus("filesystem", "p", "DirectoryHandle", DirectoryHandle);

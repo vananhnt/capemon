@@ -194,9 +194,76 @@ HOOKDEF(HRESULT, WINAPI, WMI_ExecQuery,
 	_In_	IWbemContext			*pCtx,
 	_Out_	IEnumWbemClassObject	**ppEnum
 ) {
-	HRESULT ret = 0;
+	HRESULT ret;
+
+	ret = Old_WMI_ExecQuery(_this, strQueryLanguage, strQuery, lFlags, pCtx, ppEnum);
+
+	if (!g_config.no_stealth && ret == WBEM_S_NO_ERROR && strQuery != NULL &&
+		ppEnum != NULL && *ppEnum != NULL) {
+		/* Classes that are empty-prone under a hypervisor; a sample that sums
+		 * the instance counts of these and finds 0 concludes "sandbox". */
+		static const wchar_t *target_classes[] = {
+			L"CIM_Sensor",
+			L"CIM_NumericSensor",
+			L"CIM_TemperatureSensor",
+			L"CIM_VoltageSensor",
+			L"CIM_PhysicalConnector",
+			L"CIM_Slot",
+			L"Win32_VoltageProbe",
+			L"Win32_PortConnector",
+			L"Win32_Fan"
+		};
+		lasterror_t lasterror;
+		IWbemServices *services = (IWbemServices *)_this;
+		IWbemClassObject *peek = NULL;
+		ULONG returned = 0;
+		int is_target = 0;
+		int i;
+
+		get_lasterrors(&lasterror);
+
+		for (i = 0; i < sizeof(target_classes) / sizeof(target_classes[0]); i++) {
+			if (wcsstr(strQuery, target_classes[i]) != NULL) {
+				is_target = 1;
+				break;
+			}
+		}
+
+		if (is_target) {
+			/* Peek a single instance to learn whether the enumerator is empty,
+			 * then rewind so the caller still sees the full set. */
+			(*ppEnum)->lpVtbl->Next(*ppEnum, WBEM_INFINITE, 1, &peek, &returned);
+			if (peek != NULL) {
+				peek->lpVtbl->Release(peek);
+				peek = NULL;
+			}
+			(*ppEnum)->lpVtbl->Reset(*ppEnum);
+
+			if (returned == 0 && services != NULL) {
+				/* Empty sensor/connector enumeration would count as 0 and flag
+				 * the sandbox. Re-issue against a class guaranteed non-empty so
+				 * the caller's countClass() returns >= 1 and the sum is > 0. */
+				BSTR newQuery = SysAllocString(L"SELECT * FROM Win32_PhysicalMemory");
+				IEnumWbemClassObject *newEnum = NULL;
+				HRESULT hr;
+
+				if (newQuery != NULL) {
+					hr = services->lpVtbl->ExecQuery(services, strQueryLanguage,
+						newQuery, lFlags, pCtx, &newEnum);
+					if (hr == WBEM_S_NO_ERROR && newEnum != NULL) {
+						(*ppEnum)->lpVtbl->Release(*ppEnum);
+						*ppEnum = newEnum;
+					}
+					SysFreeString(newQuery);
+				}
+			}
+		}
+
+		set_lasterrors(&lasterror);
+	}
+
 	LOQ_hresult("system", "uu", "Query", strQuery, "QueryLanguage", strQueryLanguage);
-	return Old_WMI_ExecQuery(_this, strQueryLanguage, strQuery, lFlags, pCtx, ppEnum);
+	return ret;
 }
 
 HOOKDEF(HRESULT, WINAPI, WMI_ExecQueryAsync,
