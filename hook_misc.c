@@ -603,8 +603,28 @@ HOOKDEF(BOOL, WINAPI, GetCursorPos,
 	ENSURE_STRUCT(lpPoint, POINT);
 	BOOL ret = Old_GetCursorPos(lpPoint);
 
+	if (g_config.mirage_input_sim && ret && lpPoint) {
+		/* SAGE/MIRAGE: synthesize a human-like cursor path for input-observation
+		   evasion checks (cursor-movement naturalness) regardless of sleep-skip. */
+		static int mcp_init = 0;
+		static int mcp_x, mcp_y, mcp_dir;
+		static const int mcp_dx[8] = { 4, 3, -3, -4, -3,  3, 4,  0 };
+		static const int mcp_dy[8] = { 0, 3,  4,  3, -3, -4, -3, -4 };
+		int xr = our_GetSystemMetrics(0);
+		int yr = our_GetSystemMetrics(1);
+		if (!mcp_init) { mcp_x = xr / 2; mcp_y = yr / 2; mcp_dir = 0; mcp_init = 1; }
+		mcp_x += mcp_dx[mcp_dir];
+		mcp_y += mcp_dy[mcp_dir];
+		if (mcp_x < 10) mcp_x = 10;
+		if (xr > 20 && mcp_x > xr - 10) mcp_x = xr - 10;
+		if (mcp_y < 10) mcp_y = 10;
+		if (yr > 20 && mcp_y > yr - 10) mcp_y = yr - 10;
+		mcp_dir = (mcp_dir + 1 + (random() & 1)) & 7;
+		lpPoint->x = mcp_x;
+		lpPoint->y = mcp_y;
+	}
 	/* work around the fact that skipping sleeps prevents the human module from making the system look active */
-	if (ret && time_skipped.QuadPart != last_skipped.QuadPart) {
+	else if (ret && time_skipped.QuadPart != last_skipped.QuadPart) {
 		int xres, yres;
 		xres = our_GetSystemMetrics(0);
 		yres = our_GetSystemMetrics(1);
@@ -634,6 +654,94 @@ HOOKDEF(BOOL, WINAPI, GetCursorPos,
 	else{
 		LOQ_bool("misc", "ii", "x", 0, "y", 0);
 	}
+	return ret;
+}
+
+HOOKDEF(BOOL, WINAPI, GetGUIThreadInfo,
+	_In_    DWORD idThread,
+	_Inout_ PGUITHREADINFO pgui
+) {
+	BOOL ret = Old_GetGUIThreadInfo(idThread, pgui);
+
+	if (g_config.mirage_input_sim && pgui && pgui->cbSize == sizeof(GUITHREADINFO)) {
+		/* SAGE/MIRAGE: present a moving text caret so caret-movement observation
+		   checks classify the environment as an interactive user session. */
+		static int mgt_n = 0;
+		LONG base;
+		mgt_n++;
+		pgui->flags |= GUI_CARETBLINKING;
+		pgui->hwndCaret = (HWND)(ULONG_PTR)0x00010010;
+		base = 100 + (LONG)((mgt_n % 40) * 3);
+		pgui->rcCaret.left   = base;
+		pgui->rcCaret.top    = 200 + (LONG)(mgt_n % 25);
+		pgui->rcCaret.right  = base + 2;
+		pgui->rcCaret.bottom = 216 + (LONG)(mgt_n % 25);
+		ret = TRUE;
+	}
+
+	LOQ_bool("misc", "");
+	return ret;
+}
+
+HOOKDEF(DWORD, WINAPI, GetClipboardSequenceNumber,
+	void
+) {
+	DWORD ret = Old_GetClipboardSequenceNumber();
+
+	if (g_config.mirage_input_sim) {
+		/* SAGE/MIRAGE: a clipboard-activity check (galloro_011) samples
+		   GetClipboardSequenceNumber at start and polls it over an observation
+		   window; if the value ever changes it concludes a real user copied
+		   something. Return a monotonically increasing sequence (base seeded from
+		   the real value) so successive polls differ, with an occasional held
+		   value so it doesn't tick on literally every single call. */
+		static DWORD mcs_base = 0;
+		static DWORD mcs_off = 0;
+		static int mcs_hold = 0;
+		if (mcs_base == 0)
+			mcs_base = ret ? ret : (raw_gettickcount() | 1);
+		if ((mcs_hold++ & 1) == 0)
+			mcs_off += 1 + (raw_gettickcount() % 2);
+		ret = mcs_base + mcs_off;
+	}
+
+	LOQ_zero("misc", "");
+	return ret;
+}
+
+HOOKDEF(HWND, WINAPI, GetForegroundWindow,
+	void
+) {
+	HWND ret = Old_GetForegroundWindow();
+
+	if (g_config.mirage_input_sim && ret == NULL) {
+		/* SAGE/MIRAGE: in a non-interactive analysis session there may be no
+		   foreground window, which several input checks (e.g. galloro_080's
+		   layout poll) treat as a sandbox tell. Fall back to the desktop window
+		   so the precondition "an active window exists" holds. */
+		ret = GetDesktopWindow();
+	}
+
+	LOQ_nonnull("misc", "p", "ForegroundWindow", (DWORD_PTR)ret);
+	return ret;
+}
+
+HOOKDEF(SHORT, WINAPI, GetKeyState,
+	_In_ int nVirtKey
+) {
+	SHORT ret = Old_GetKeyState(nVirtKey);
+
+	if (g_config.mirage_input_sim && (nVirtKey == VK_CAPITAL || nVirtKey == VK_NUMLOCK)) {
+		/* SAGE/MIRAGE: alternate the lock-key TOGGLE bit (0x0001) on each read so a
+		   lock-key-toggle check (galloro_086) sees a state transition on every injected
+		   Caps/Num key-down and counts enough toggles to take the real-user branch. */
+		static int mgks_caps = 0;
+		static int mgks_num = 0;
+		int t = (nVirtKey == VK_CAPITAL) ? ((++mgks_caps) & 1) : ((++mgks_num) & 1);
+		ret = (SHORT)((ret & ~0x0001) | t);
+	}
+
+	LOQ_nonzero("windows", "i", "KeyCode", nVirtKey);
 	return ret;
 }
 
@@ -1677,6 +1785,21 @@ HOOKDEF(HKL, WINAPI, GetKeyboardLayout,
 	HKL ret = Old_GetKeyboardLayout(idThread);
 	if (g_config.lang)
 		ret = (HKL)(DWORD_PTR)g_config.lang;
+	if (g_config.mirage_input_sim) {
+		/* SAGE/MIRAGE: a keyboard-layout-switch check (galloro_080) polls
+		   GetKeyboardLayout over a window and concludes "real user" only if the
+		   active layout CHANGES (a human toggling input languages). Alternate
+		   between the base layout and a second plausible layout on successive
+		   reads so the sample observes a switch. Never return NULL (the sample
+		   treats NULL as "no foreground / sandbox"). */
+		static int mgkl_poll = 0;
+		DWORD_PTR base = g_config.lang ? (DWORD_PTR)g_config.lang
+									   : (ret ? (DWORD_PTR)ret : 0x04090409);
+		DWORD_PTR alt  = 0x04110411; /* ja-JP */
+		if (base == alt)
+			alt = 0x04070407; /* de-DE */
+		ret = (HKL)(((++mgkl_poll) & 1) ? base : alt);
+	}
 	const char* LanguageName = NULL;
 	if (ret)
 		LanguageName = GetLanguageName((LANGID)ret);

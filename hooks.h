@@ -2003,6 +2003,23 @@ HOOKDEF(BOOL, WINAPI, GetCursorPos,
 	_Out_ LPPOINT lpPoint
 );
 
+HOOKDEF(BOOL, WINAPI, GetGUIThreadInfo,
+	_In_    DWORD idThread,
+	_Inout_ PGUITHREADINFO pgui
+);
+
+HOOKDEF(DWORD, WINAPI, GetClipboardSequenceNumber,
+	void
+);
+
+HOOKDEF(HWND, WINAPI, GetForegroundWindow,
+	void
+);
+
+HOOKDEF(SHORT, WINAPI, GetKeyState,
+	_In_ int nVirtKey
+);
+
 HOOKDEF(BOOL, WINAPI, GetComputerNameA,
 	_Out_	PCTSTR lpBuffer,
 	_Inout_  LPDWORD lpnSize
@@ -2564,6 +2581,12 @@ HOOKDEF(ULONG, WINAPI, GetAdaptersAddresses,
 HOOKDEF(DWORD, WINAPI, GetAdaptersInfo,
 	_Out_   PVOID pAdapterInfo, // PIP_ADAPTER_INFO
 	_Inout_ PULONG		   pOutBufLen
+);
+
+HOOKDEF(DWORD, WINAPI, GetIpNetTable,
+	_Out_   PVOID  IpNetTable, // PMIB_IPNETTABLE
+	_Inout_ PULONG SizePointer,
+	_In_    BOOL   Order
 );
 
 HOOKDEF(ULONG, WINAPI, NetGetJoinInformation,
